@@ -41,7 +41,136 @@
   }
   var S = load();
   var ui = { modal: null, toast: null, range: 'month', pfilter: 'all', bfilter: 'all', showDone: {} };
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+
+  /* ---------- cloud (Supabase + Discord) ---------- */
+  var CFG = window.FLEXLY_CONFIG || {};
+  var CLOUD = !!(CFG.supabaseUrl && CFG.supabaseKey && window.supabase);
+  var sb = CLOUD ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { flowType: 'pkce', persistSession: true, detectSessionInUrl: true, autoRefreshToken: true } }) : null;
+  var session = null, myId = null, booting = CLOUD, profile = { name: '', avatar: '' };
+  var PERSONAL = ['v', 'onboarded', 'ob', 'hideStart', 'user', 'habits', 'log', 'seenBadges'];
+  if (CLOUD) S.projects = [];
+  var pushTimer;
+  function personal() { var o = {}; PERSONAL.forEach(function (k) { o[k] = S[k]; }); return o; }
+  function save() {
+    if (!CLOUD) { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} return; }
+    if (!myId) return;
+    try { localStorage.setItem(KEY + '-' + myId, JSON.stringify(personal())); } catch (e) {}
+    clearTimeout(pushTimer); pushTimer = setTimeout(pushPersonal, 700);
+  }
+  function pushPersonal() {
+    if (!myId) return;
+    ui.lastPush = Date.now();
+    sb.from('user_state').upsert({ user_id: myId, data: personal(), updated_at: new Date().toISOString() }).then(function (r) { if (r.error) { console.error(r.error); toast(t('sync_err')); } });
+  }
+  var queue = Promise.resolve(), pending = 0, refreshTimer;
+  function remote(fn) {
+    if (!CLOUD) return;
+    pending++;
+    queue = queue.then(fn).then(function (r) { if (r && r.error) throw r.error; })
+      .catch(function (e) { console.error(e); toast(t('sync_err')); })
+      .then(function () { pending--; scheduleRefresh(); });
+  }
+  function scheduleRefresh(ms) { if (!CLOUD) return; clearTimeout(refreshTimer); refreshTimer = setTimeout(function () { if (pending) scheduleRefresh(); else refresh(); }, ms || 500); }
+  function uniq(a) { return a.filter(function (x, i) { return a.indexOf(x) === i; }); }
+  function byProject(rows, id) { return rows.filter(function (r) { return r.project_id === id; }); }
+  async function refresh() {
+    if (!CLOUD || !myId) return;
+    var mem = await sb.from('project_members').select('project_id,user_id,joined_at');
+    if (mem.error) { console.error(mem.error); return; }
+    var pids = uniq(mem.data.map(function (r) { return r.project_id; }));
+    var uids = uniq(mem.data.map(function (r) { return r.user_id; }).concat([myId]));
+    var rs = pids.length ? await Promise.all([
+      sb.from('projects').select('*').in('id', pids),
+      sb.from('milestones').select('*').in('project_id', pids).order('created_at'),
+      sb.from('tasks').select('*').in('project_id', pids).order('created_at'),
+      sb.from('feed').select('*').in('project_id', pids).order('created_at', { ascending: false }).limit(1000),
+      sb.from('cheers').select('feed_id,user_id'),
+      sb.from('profiles').select('id,name,avatar_url').in('id', uids),
+      sb.from('notes').select('*').in('project_id', pids).order('created_at', { ascending: false }).limit(500)
+    ]) : null;
+    if (rs && rs.some(function (r) { return r.error; })) { console.error(rs.map(function (r) { return r.error; })); return; }
+    if (pending) return scheduleRefresh();
+    if (!rs) { S.projects = []; return afterRefresh(); }
+    var prof = {}; rs[5].data.forEach(function (r) { prof[r.id] = r; });
+    var ch = {}; rs[4].data.forEach(function (c) { (ch[c.feed_id] = ch[c.feed_id] || []).push(c.user_id); });
+    S.projects = rs[0].data.sort(function (a, b) { return a.created_at < b.created_at ? -1 : 1; }).map(function (r) {
+      var members = byProject(mem.data, r.id).sort(function (a, b) { return a.joined_at < b.joined_at ? -1 : 1; }).map(function (m) {
+        var pf = prof[m.user_id] || {};
+        return { id: m.user_id, name: pf.name || '?', avatar: pf.avatar_url || '', me: m.user_id === myId };
+      });
+      return {
+        id: r.id, name: r.name, desc: r.descr, color: r.color, deadline: r.deadline || '', created: ymd(new Date(r.created_at)), owner: r.owner, invite: r.invite_code, members: members,
+        milestones: byProject(rs[1].data, r.id).map(function (x) { return { id: x.id, name: x.name, due: x.due || '' }; }),
+        tasks: byProject(rs[2].data, r.id).map(function (x) { return { id: x.id, title: x.title, who: x.assignee || '', due: x.due || '', ms: x.milestone_id || '', done: x.done, doneAt: x.done_at || null, doneBy: x.done_by || '' }; }),
+        feed: byProject(rs[3].data, r.id).slice(0, 60).map(function (e) { var cs = ch[e.id] || [], mine = cs.indexOf(myId) >= 0; return { id: e.id, type: e.type, who: e.actor || '', x: e.x, n: e.n, at: e.created_at, cheers: cs.length - (mine ? 1 : 0), cheered: mine }; }),
+        notes: byProject(rs[6].data, r.id).map(function (n) { return { id: n.id, who: n.author, body: n.body, at: n.created_at }; })
+      };
+    });
+    afterRefresh();
+  }
+  function afterRefresh() {
+    var now = unlockedIds(), n = now.filter(function (i) { return S.seenBadges.indexOf(i) < 0; });
+    if (n.length) { S.seenBadges = now; save(); toast(t('new_badge', { x: t('b_' + n[0]) }), 'award'); }
+    render();
+  }
+  async function pullPersonal() {
+    var r = await sb.from('user_state').select('data,updated_at').eq('user_id', myId).maybeSingle();
+    if (r.error) throw r.error;
+    return r.data;
+  }
+  function applyPersonal(d) { PERSONAL.forEach(function (k) { if (k in d) S[k] = d[k]; }); S.user = Object.assign(fresh().user, S.user || {}); }
+  var channel;
+  function subscribe() {
+    if (channel) return;
+    channel = sb.channel('flexly-sync');
+    ['projects', 'project_members', 'milestones', 'tasks', 'feed', 'cheers', 'notes'].forEach(function (tb) {
+      channel.on('postgres_changes', { event: '*', schema: 'public', table: tb }, function () { scheduleRefresh(400); });
+    });
+    channel.subscribe();
+  }
+  async function handleJoin() {
+    var code = sessionStorage.getItem('flexly-join'); if (!code) return;
+    sessionStorage.removeItem('flexly-join');
+    var r = await sb.rpc('join_project', { code: code });
+    if (r.error || !r.data) { toast(t('join_bad')); return; }
+    var pid = r.data;
+    await refresh();
+    var p = proj(pid);
+    if (p && !p.feed.some(function (e) { return e.type === 'member' && e.who === myId; })) addEvent(p, { type: 'member', who: myId });
+    if (p) toast(t('joined', { x: p.name }));
+    location.hash = '#/project/' + pid;
+  }
+  async function startCloud() {
+    myId = session.user.id;
+    var md = session.user.user_metadata || {};
+    profile = { name: (md.custom_claims && md.custom_claims.global_name) || md.full_name || md.name || '', avatar: md.avatar_url || '' };
+    try {
+      var row = await pullPersonal();
+      if (row && row.data && row.data.v === 1) { applyPersonal(row.data); ui.stateAt = row.updated_at; }
+      else {
+        // first sign-in: bring over what was saved on this device before accounts existed
+        var local = null; try { local = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
+        if (local && local.v === 1) applyPersonal(local);
+        if (!S.user.name) S.user.name = profile.name;
+        pushPersonal();
+      }
+    } catch (e) { console.error(e); toast(t('sync_err')); }
+    if (!S.user.name) S.user.name = profile.name;
+    if (!S.seenBadges.length) S.seenBadges = unlockedIds();
+    booting = false;
+    await refresh();
+    await handleJoin();
+    subscribe();
+    render();
+  }
+  document.addEventListener('visibilitychange', async function () {
+    if (!CLOUD || !myId || document.hidden) return;
+    scheduleRefresh(100);
+    try { var row = await pullPersonal(); if (row && row.data && row.updated_at !== ui.stateAt && Date.now() - (ui.lastPush || 0) > 5000) { ui.stateAt = row.updated_at; applyPersonal(row.data); render(); } } catch (e) {}
+  });
+  function signIn() {
+    sb.auth.signInWithOAuth({ provider: 'discord', options: { redirectTo: location.origin + location.pathname } });
+  }
 
   /* ---------- i18n ---------- */
   function L() { return I18N[S.user.lang] || I18N.ar; }
@@ -70,7 +199,7 @@
     var h = Math.floor(m / 60); if (h < 24) return t('ago_hour', { n: h });
     return t('ago_day', { n: Math.floor(h / 24) });
   }
-  function uid() { return Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3); }
+  function uid() { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }); }
   function initial(n) { n = (n || '').trim(); return n ? esc(n.charAt(0).toUpperCase()) : '؟'; }
 
   /* ---------- habits logic ---------- */
@@ -126,9 +255,18 @@
 
   /* ---------- projects logic ---------- */
   function proj(id) { return S.projects.filter(function (p) { return p.id === id; })[0]; }
+  function groups(p) {
+    var gs = p.members.map(function (m) { return { m: m, tasks: p.tasks.filter(function (x) { return x.who === m.id; }) }; });
+    var un = p.tasks.filter(function (x) { return !x.who || !member(p, x.who); });
+    if (un.length) gs.push({ m: null, tasks: un });
+    gs.forEach(function (g) { g.done = g.tasks.filter(function (x) { return x.done; }).length; g.pct = g.tasks.length ? Math.round(g.done / g.tasks.length * 100) : 0; });
+    return gs;
+  }
   function pstats(p) {
     var total = p.tasks.length, done = p.tasks.filter(function (x) { return x.done; }).length;
-    return { total: total, done: done, pct: total ? Math.round(done / total * 100) : 0, complete: total > 0 && done === total };
+    var gs = groups(p).filter(function (g) { return g.tasks.length; });
+    var pct = gs.length ? Math.round(gs.reduce(function (a, g) { return a + g.done / g.tasks.length; }, 0) / gs.length * 100) : 0;
+    return { total: total, done: done, pct: pct, complete: total > 0 && done === total, groups: gs.length };
   }
   function deadlineInfo(p) {
     if (pstats(p).complete) return { cls: 'accent', text: t('delivered'), st: 'done' };
@@ -142,10 +280,16 @@
   function member(p, id) { return p.members.filter(function (m) { return m.id === id; })[0]; }
   function msDone(p, ms) { var ts = p.tasks.filter(function (x) { return x.ms === ms.id; }); return ts.length > 0 && ts.every(function (x) { return x.done; }); }
   function msPct(p, ms) { var ts = p.tasks.filter(function (x) { return x.ms === ms.id; }); return ts.length ? Math.round(ts.filter(function (x) { return x.done; }).length / ts.length * 100) : 0; }
-  function addEvent(p, ev) { ev.id = uid(); ev.at = new Date().toISOString(); ev.cheers = 0; ev.cheered = false; p.feed.unshift(ev); if (p.feed.length > 60) p.feed.length = 60; }
+  function addEvent(p, ev) {
+    ev.id = uid(); ev.at = new Date().toISOString(); ev.cheers = 0; ev.cheered = false; p.feed.unshift(ev); if (p.feed.length > 60) p.feed.length = 60;
+    remote(function () { return sb.from('feed').insert({ id: ev.id, project_id: p.id, type: ev.type, actor: ev.who || null, x: ev.x || null, n: ev.n || null }); });
+  }
+  function isOwner(p) { return !CLOUD || p.owner === myId; }
+  function canRemove(p, m) { return !m.me && (!CLOUD || p.owner === myId); }
 
   /* ---------- points & badges ---------- */
-  function allTasksDone() { var n = 0; S.projects.forEach(function (p) { n += p.tasks.filter(function (x) { return x.done; }).length; }); return n; }
+  function mineDone(x) { return x.done && (!CLOUD || x.doneBy === myId); }
+  function allTasksDone() { var n = 0; S.projects.forEach(function (p) { n += p.tasks.filter(mineDone).length; }); return n; }
   function points() {
     var pts = totalChecks() * 10 + allTasksDone() * 20;
     S.projects.forEach(function (p) { p.milestones.forEach(function (m) { if (msDone(p, m)) pts += 50; }); if (pstats(p).complete) pts += 100; });
@@ -222,7 +366,7 @@
     return '<div class="app"><aside class="sidebar"><div class="brand"><span class="logo">' + icon('circlecheck', 22, 2) + '</span><b>' + t('appName') + '</b></div>' +
       '<nav class="nav" aria-label="' + t('appName') + '">' + nav + '</nav>' +
       '<div class="side-projects"><div class="side-label">' + t('my_projects') + '</div>' + plist + '</div>' +
-      '<a href="#/achievements" class="usercard"><span class="avatar" style="background:' + AV[0] + '">' + initial(S.user.name || t('you')) + '</span><span class="grow"><b style="display:block;font-size:14px">' + esc(S.user.name || t('you')) + '</b><span class="xs muted">' + t('level_n', { n: lv.l }) + ' · ' + t('points_n', { n: pts }) + '</span></span></a></aside>' +
+      '<a href="#/achievements" class="usercard">' + avatar({ name: S.user.name || t('you'), avatar: profile.avatar }, 0) + '<span class="grow"><b style="display:block;font-size:14px">' + esc(S.user.name || t('you')) + '</b><span class="xs muted">' + t('level_n', { n: lv.l }) + ' · ' + t('points_n', { n: pts }) + '</span></span></a></aside>' +
       '<main class="main" id="main"><div class="container">' +
       '<div class="mobile-top"><div class="brand"><span class="logo" style="width:32px;height:32px;border-radius:10px">' + icon('circlecheck', 18, 2) + '</span><b>' + t('appName') + '</b></div><span class="chip accent">' + t('level_n', { n: lv.l }) + '</span></div>' +
       content + '</div></main>' +
@@ -236,9 +380,14 @@
   function emptyBox(ic, title, text, btn) { return '<div class="empty"><span class="ic">' + icon(ic, 28) + '</span><b>' + title + '</b><p>' + text + '</p>' + (btn || '') + '</div>'; }
   function stat(k, v, h, ic, cls) { return '<div class="stat ' + (cls || '') + '"><div class="k">' + (ic ? icon(ic, 16, 2) : '') + k + '</div><div class="v">' + v + '</div>' + (h ? '<div class="h">' + h + '</div>' : '') + '</div>'; }
   function checkBtn(on, act, id, label) { return '<button class="check ' + (on ? 'on' : '') + '" data-act="' + act + '" data-id="' + id + '" role="checkbox" aria-checked="' + on + '" aria-label="' + esc(label) + '"><span>' + (on ? icon('check', 15, 3) : '') + '</span></button>'; }
-  function avatar(m, i) { return '<span class="avatar" title="' + esc(m.name) + '" style="background:' + AV[(i || 0) % AV.length] + '">' + initial(m.name) + '</span>'; }
+  function avatar(m, i, size) {
+    var st = size ? 'width:' + size + 'px;height:' + size + 'px;' : '';
+    if (m.avatar && /^https:\/\//.test(m.avatar)) return '<img class="avatar" alt="" title="' + esc(m.name) + '" src="' + esc(m.avatar) + '" style="' + st + 'object-fit:cover" referrerpolicy="no-referrer">';
+    return '<span class="avatar" title="' + esc(m.name) + '" style="' + st + 'background:' + AV[(i || 0) % AV.length] + '">' + initial(m.name) + '</span>';
+  }
   function memberIdx(p, id) { for (var i = 0; i < p.members.length; i++) if (p.members[i].id === id) return i; return 0; }
   function memberName(p, m) { return m.me ? t('you') : m.name; }
+  function ownerChip(p, m) { return CLOUD && p.owner === m.id ? ' <span class="chip" style="padding:1px 8px">' + t('owner') + '</span>' : ''; }
 
   function weekBars() {
     var ws = weekStart(today()), td = today(), any = false, out = '', lab = '';
@@ -399,13 +548,13 @@
     return (wn ? '<b>' + wn + '</b> ' : '') + (map[e.type] || '');
   }
 
-  function taskRow(p, x, showProject) {
+  function taskRow(p, x, showProject, inCard) {
     var who = x.who ? member(p, x.who) : null, ms = x.ms ? p.milestones.filter(function (m) { return m.id === x.ms; })[0] : null;
     var dueChip = '';
     if (x.due && !x.done) { var n = diff(today(), x.due); dueChip = '<span class="chip ' + (n < 0 ? 'danger' : n <= 1 ? 'warn' : '') + '">' + fmt(x.due, { day: 'numeric', month: 'short' }) + '</span>'; }
     return '<div class="check-row ' + (x.done ? 'done' : '') + '">' + checkBtn(x.done, 'toggleTask', p.id + ':' + x.id, x.title) +
       '<div class="grow"><div class="title">' + esc(x.title) + '</div><div class="meta">' + (showProject ? '<span class="dot" style="display:inline-block;background:' + p.color + ';margin-inline-end:5px"></span>' + esc(p.name) : '') + (ms ? (showProject ? ' · ' : '') + esc(ms.name) : '') + '</div></div>' +
-      dueChip + (who ? avatar(who, memberIdx(p, who.id)) : '') +
+      dueChip + (who && !inCard ? avatar(who, memberIdx(p, who.id)) : '') +
       (showProject ? '' : '<button class="icon-btn" data-act="editTask" data-id="' + p.id + ':' + x.id + '" aria-label="' + t('edit') + '">' + icon('edit', 17) + '</button>') + '</div>';
   }
 
@@ -416,7 +565,7 @@
     var h = '<div><a href="#/projects" class="small row" style="gap:4px;display:inline-flex">' + '<span style="display:inline-flex;transform:scaleX(' + (S.user.lang === 'ar' ? -1 : 1) + ')">' + icon('back', 16, 2) + '</span>' + t('all_projects') + '</a></div>' +
       '<div class="page-head"><div class="row" style="gap:14px;min-width:0"><span class="picon" style="background:' + p.color + ';width:50px;height:50px;border-radius:14px">' + icon('folder', 24, 2) + '</span><div style="min-width:0"><h1 style="overflow-wrap:anywhere">' + esc(p.name) + '</h1><div class="sub">' + esc(p.desc || '') + (p.desc ? ' · ' : '') + t('members_count', { n: p.members.length }) + (p.deadline ? ' · ' + t('deadline') + ' ' + fmt(p.deadline) : '') + '</div></div></div>' +
       '<div class="row wrap"><div class="avatars">' + p.members.slice(0, 6).map(function (m, i) { return avatar(m, i); }).join('') + '</div>' +
-      '<button class="btn ghost sm" data-act="addMember" data-id="' + p.id + '">' + icon('users', 16, 2) + t('add_member') + '</button>' +
+      '<button class="btn ghost sm" data-act="addMember" data-id="' + p.id + '">' + icon('users', 16, 2) + (CLOUD ? t('invite') : t('add_member')) + '</button>' +
       '<button class="btn sm" data-act="newTask" data-id="' + p.id + '">' + icon('plus', 16, 2.2) + t('new_task') + '</button>' +
       '<button class="icon-btn" data-act="editProject" data-id="' + p.id + '" aria-label="' + t('edit_project') + '">' + icon('edit', 18) + '</button></div></div>';
 
@@ -425,7 +574,7 @@
     if (p.deadline) { var span = Math.max(1, diff(p.created, p.deadline)); timeP = Math.max(0, Math.min(100, Math.round(diff(p.created, today()) / span * 100))); }
     var verdict = st.complete ? t('st_done') : timeP == null ? '' : st.pct >= timeP + 5 ? t('ahead') : st.pct + 10 < timeP ? t('behind') : t('on_track');
     h += '<section class="stats" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">' +
-      '<div class="stat" style="grid-column:span 2;display:flex;align-items:center;gap:18px;min-width:0">' + ring(st.pct, '', t('complete')) + '<div class="grow"><b style="font-size:16px">' + (verdict || t('progress')) + '</b><div class="small muted" style="margin-top:4px">' + (timeP != null ? t('track_text', { p: st.pct, t: timeP }) : t('no_deadline_text')) + '</div></div></div>' +
+      '<div class="stat" style="grid-column:span 2;display:flex;align-items:center;gap:18px;min-width:0">' + ring(st.pct, '', t('complete')) + '<div class="grow"><b style="font-size:16px">' + (verdict || t('progress')) + '</b><div class="small muted" style="margin-top:4px">' + (timeP != null ? t('track_text', { p: st.pct, t: timeP }) : t('no_deadline_text')) + '</div>' + (st.groups > 1 ? '<div class="xs muted" style="margin-top:4px">' + t('avg_hint', { n: st.groups }) + '</div>' : '') + '</div></div>' +
       (p.deadline ? '<div class="stat ' + (di.cls === 'danger' || di.cls === 'warn' ? 'warn' : '') + '"><div class="k">' + icon('cal', 16, 2) + t('deadline') + ': ' + fmt(p.deadline) + '</div><div class="v" style="font-size:22px">' + di.text + '</div>' + (timeP != null && !st.complete ? '<div class="bar" style="margin-top:8px;height:6px"><i style="width:' + timeP + '%;background:var(--warn)"></i></div><div class="h">' + t('time_passed', { n: timeP }) + '</div>' : '') + '</div>'
         : '<div class="stat"><div class="k">' + icon('cal', 16, 2) + t('deadline') + '</div><div class="v" style="font-size:18px">' + t('no_deadline') + '</div><button class="btn ghost sm" style="margin-top:8px" data-act="editProject" data-id="' + p.id + '">' + t('edit') + '</button></div>') +
       stat(t('tasks'), st.done + ' <small>' + t('of_n', { n: st.total }) + '</small>', '', 'target') + '</section>';
@@ -437,30 +586,46 @@
     }).join('') + '</div>' : '<p class="small muted" style="margin:0">' + t('no_milestones') + '</p>';
     h += '<section class="card"><div class="card-head"><h2>' + t('milestones') + '</h2><button class="btn ghost sm" data-act="newMs" data-id="' + p.id + '">' + icon('plus', 15, 2.2) + t('new_milestone') + '</button></div>' + msh + '</section>';
 
-    // tasks + wall
-    var open = p.tasks.filter(function (x) { return !x.done; }).sort(function (a, b) { return (a.due || '9999') < (b.due || '9999') ? -1 : 1; });
-    var closed = p.tasks.filter(function (x) { return x.done; });
-    var th = p.tasks.length ? '<div class="list">' + open.map(function (x) { return taskRow(p, x); }).join('') + '</div>' +
-      (closed.length ? '<button class="btn ghost sm" style="margin-top:10px" data-act="showDone" data-id="' + p.id + '">' + t('show_done', { n: closed.length }) + '</button>' + (ui.showDone[p.id] ? '<div class="list" style="margin-top:10px">' + closed.map(function (x) { return taskRow(p, x); }).join('') + '</div>' : '') : '')
-      : emptyBox('target', t('tasks'), t('no_tasks_project'), '<button class="btn" data-act="newTask" data-id="' + p.id + '">' + t('new_task') + '</button>');
+    // member cards: each member has their own tasks and progress bar
+    var gs = groups(p);
+    var cards = gs.map(function (g) {
+      var m = g.m, open = g.tasks.filter(function (x) { return !x.done; }).sort(function (a, b) { return (a.due || '9999') < (b.due || '9999') ? -1 : 1; }), closed = g.tasks.filter(function (x) { return x.done; });
+      var key = p.id + ':' + (m ? m.id : '_');
+      var head = '<div class="row">' + (m ? avatar(m, memberIdx(p, m.id), 40) : '<span class="avatar" style="width:40px;height:40px;background:var(--line);color:var(--muted)">' + icon('target', 18) + '</span>') +
+        '<div class="grow"><b>' + (m ? esc(memberName(p, m)) + ownerChip(p, m) : t('unassigned')) + '</b><div class="xs muted">' + t('tasks_n', { done: g.done, total: g.tasks.length }) + '</div></div>' +
+        '<b style="font-size:20px">' + g.pct + '%</b>' + (m && canRemove(p, m) ? '<button class="icon-btn" data-act="delMember" data-id="' + p.id + ':' + m.id + '" aria-label="' + t('remove_member') + ' ' + esc(m.name) + '">' + icon('x', 16) + '</button>' : '') + '</div>';
+      var bar = '<div class="bar" style="height:12px" role="progressbar" aria-valuenow="' + g.pct + '" aria-valuemin="0" aria-valuemax="100" aria-label="' + t('progress') + '"><i style="width:' + g.pct + '%;' + (g.pct === 100 ? '' : 'background:' + p.color) + '"></i></div>';
+      var list = g.tasks.length ? '<div class="list">' + open.map(function (x) { return taskRow(p, x, false, true); }).join('') +
+        (closed.length ? (ui.showDone[key] ? closed.map(function (x) { return taskRow(p, x, false, true); }).join('') : '') + '<button class="btn ghost sm" style="align-self:flex-start" data-act="showDone" data-id="' + key + '">' + t('show_done', { n: closed.length }) + '</button>' : '') + '</div>'
+        : '<p class="small muted" style="margin:0">' + t('member_no_tasks') + '</p>';
+      return '<section class="card mcard">' + head + bar + list + '<button class="btn ghost sm" style="align-self:flex-start" data-act="newTask" data-id="' + p.id + '" data-who="' + (m ? m.id : '') + '">' + icon('plus', 15, 2.2) + t('new_task') + '</button></section>';
+    }).join('');
+    h += '<div class="card-head" style="margin:6px 0 -8px"><h2 style="font-size:19px">' + t('member_cards') + '</h2><button class="btn ghost sm" data-act="addMember" data-id="' + p.id + '">' + icon('users', 15, 2) + (CLOUD ? t('invite') : t('add_member')) + '</button></div>';
+    h += '<div class="mgrid">' + cards + '</div>';
+
+    // team notes
+    var notes = (p.notes || []).map(function (n) {
+      var who = member(p, n.who) || { name: '?', id: n.who };
+      var mine = CLOUD ? n.who === myId : true;
+      return '<article class="post">' + avatar(who, memberIdx(p, who.id)) + '<div class="grow"><div class="row between"><b class="small">' + esc(memberName(p, who)) + '</b><span class="xs muted">' + ago(n.at) + '</span></div><div class="small" style="white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px">' + esc(n.body) + '</div></div>' +
+        (mine ? '<button class="icon-btn" style="width:36px;height:36px" data-act="delNote" data-id="' + p.id + ':' + n.id + '" aria-label="' + t('delete') + '">' + icon('trash', 15) + '</button>' : '') + '</article>';
+    }).join('');
+    var noteBox = '<form data-form="note" data-id="' + p.id + '" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px"><label class="sr" for="note-' + p.id + '">' + t('note_ph') + '</label><textarea id="note-' + p.id + '" class="input" name="body" maxlength="1000" required data-keep placeholder="' + t('note_ph') + '"></textarea><div class="row" style="justify-content:flex-end"><button class="btn sm" type="submit">' + t('post_note') + '</button></div></form>';
+
     var wall = p.feed.length ? '<div class="feed">' + p.feed.slice(0, 12).map(function (e) {
       var big = e.type === 'milestone' || e.type === 'project', who = e.who ? member(p, e.who) : null;
       return '<article class="post ' + (big ? 'big' : '') + '">' + (who ? avatar(who, memberIdx(p, who.id)) : '<span class="avatar" style="background:var(--warn);color:#fff">' + icon(big ? 'trophy' : 'award', 16, 2) + '</span>') +
         '<div class="grow"><div class="small ptext">' + eventText(p, e) + '</div>' + (big ? '<span class="chip warn" style="margin-top:6px">' + icon('award', 13, 2) + t(e.type === 'project' ? 'big_project' : 'big_milestone') + '</span>' : '') +
         '<div class="row" style="margin-top:6px"><button class="btn ' + (e.cheered ? '' : 'ghost') + ' sm" data-act="cheer" data-id="' + p.id + ':' + e.id + '" aria-pressed="' + !!e.cheered + '">' + icon('thumb', 15, 2) + t('cheer') + (e.cheers + (e.cheered ? 1 : 0) ? ' ' + (e.cheers + (e.cheered ? 1 : 0)) : '') + '</button><span class="xs muted">' + ago(e.at) + '</span></div></div></article>';
     }).join('') + '</div>' : '<p class="small muted" style="margin:0">' + t('wall_empty') + '</p>';
-    h += '<div class="cols"><section class="card wide"><div class="card-head"><h2>' + t('tasks') + '</h2><button class="btn sm" data-act="newTask" data-id="' + p.id + '">' + icon('plus', 15, 2.2) + t('new_task') + '</button></div>' + th + '</section><section class="card"><div class="card-head"><h2>' + t('wall') + '</h2></div>' + wall + '</section></div>';
+    h += '<div class="cols"><section class="card"><div class="card-head"><h2>' + t('notes') + '</h2><span class="small muted">' + t('notes_hint') + '</span></div>' + noteBox + '<div class="feed">' + (notes || '<p class="small muted" style="margin:0">' + t('notes_empty') + '</p>') + '</div></section>' +
+      '<section class="card"><div class="card-head"><h2>' + t('wall') + '</h2></div>' + wall + '</section></div>';
 
-    // members & weekly chart
-    var maxT = 1; var contrib = p.members.map(function (m) { var n = p.tasks.filter(function (x) { return x.done && x.who === m.id; }).length; if (n > maxT) maxT = n; return { m: m, n: n }; });
-    var mh = '<div class="list">' + contrib.map(function (o, i) {
-      return '<div class="row">' + avatar(o.m, i) + '<div class="grow"><div class="row between small"><b>' + esc(memberName(p, o.m)) + '</b><span class="muted">' + t('n_tasks', { n: o.n }) + '</span></div><div class="bar" style="margin-top:5px"><i style="width:' + Math.round(o.n / maxT * 100) + '%"></i></div></div>' + (o.m.me ? '' : '<button class="icon-btn" data-act="delMember" data-id="' + p.id + ':' + o.m.id + '" aria-label="' + t('remove_member') + ' ' + esc(o.m.name) + '">' + icon('x', 16) + '</button>') + '</div>';
-    }).join('') + '</div>';
+    // tasks completed per week
     var ws = weekStart(today()), wb = '', wl = '', mx = 1, vals = [];
     for (var i = 7; i >= 0; i--) { var w0 = addDays(ws, -7 * i), w1 = addDays(w0, 7); var n = p.tasks.filter(function (x) { return x.done && x.doneAt && x.doneAt >= w0 && x.doneAt < w1; }).length; vals.push({ n: n, w: w0 }); if (n > mx) mx = n; }
     vals.forEach(function (v, k) { wb += '<div class="b"><em>' + (v.n || '') + '</em><i class="' + (k === 7 ? 'hl' : '') + '" style="height:' + (v.n ? Math.max(4, v.n / mx * 100) : 2) + '%"></i></div>'; wl += '<span class="' + (k === 7 ? 'hl' : '') + '">' + fmt(v.w, { day: 'numeric', month: 'numeric' }) + '</span>'; });
-    h += '<div class="cols"><section class="card"><div class="card-head"><h2>' + t('contribution') + '</h2><button class="btn ghost sm" data-act="addMember" data-id="' + p.id + '">' + icon('plus', 15, 2.2) + t('add_member') + '</button></div>' + mh + '</section>' +
-      '<section class="card wide"><div class="card-head"><h2>' + t('weekly_done') + '</h2><span class="small muted">' + t('last8w') + '</span></div><div class="bars" role="img" aria-label="' + t('weekly_done') + '">' + wb + '</div><div class="bar-labels">' + wl + '</div></section></div>';
+    h += '<section class="card"><div class="card-head"><h2>' + t('weekly_done') + '</h2><span class="small muted">' + t('last8w') + '</span></div><div class="bars" role="img" aria-label="' + t('weekly_done') + '">' + wb + '</div><div class="bar-labels">' + wl + '</div></section>';
     return h;
   }
 
@@ -469,7 +634,7 @@
     for (var i = 7; i >= 0; i--) {
       var w0 = addDays(ws, -7 * i), w1 = addDays(w0, 7), pts = 0;
       for (var d in S.log) if (d >= w0 && d < w1) pts += S.log[d].length * 10;
-      S.projects.forEach(function (p) { p.tasks.forEach(function (x) { if (x.done && x.doneAt && x.doneAt >= w0 && x.doneAt < w1) pts += 20; }); });
+      S.projects.forEach(function (p) { p.tasks.forEach(function (x) { if (mineDone(x) && x.doneAt && x.doneAt >= w0 && x.doneAt < w1) pts += 20; }); });
       out.push({ w: w0, v: pts });
     }
     return out;
@@ -497,6 +662,7 @@
   function viewSettings() {
     var u = S.user;
     var h = '<div class="page-head"><div><h1>' + t('settings_title') + '</h1><div class="sub">' + t('settings_sub') + '</div></div></div>';
+    if (CLOUD) h += '<section class="card row wrap" style="gap:14px">' + avatar({ name: S.user.name || profile.name, avatar: profile.avatar }, 0, 52) + '<div class="grow"><b style="font-size:16px">' + esc(profile.name || S.user.name) + '</b><div class="small muted">' + t('signed_in_discord') + '</div></div><button class="btn ghost" data-act="signOut">' + t('sign_out') + '</button></section>';
     h += '<div class="cols"><div class="stack"><section class="card"><div class="card-head"><h2>' + t('profile') + '</h2></div><form class="row" data-form="name" style="align-items:flex-end"><div class="field grow"><label for="set-name">' + t('your_name') + '</label><input id="set-name" class="input" name="name" maxlength="40" value="' + esc(u.name) + '" placeholder="' + t('ob_name_ph') + '"></div><button class="btn" type="submit">' + t('save') + '</button></form></section>' +
       '<section class="card"><div class="card-head"><h2>' + t('language') + '</h2></div>' + seg('lang', [['ar', 'العربية'], ['en', 'English']], u.lang) + '</section>' +
       '<section class="card"><div class="card-head"><h2>' + t('calendar') + '</h2></div>' + seg('cal', [['greg', t('cal_greg')], ['hijri', t('cal_hijri')]], u.cal) +
@@ -505,7 +671,7 @@
         var dark = document.documentElement.getAttribute('data-mode') === 'dark';
         return '<button role="radio" aria-checked="' + (u.theme === th.id) + '" class="swatch ' + (u.theme === th.id ? 'on' : '') + '" data-act="set" data-k="theme" data-v="' + th.id + '"><i style="background:' + (dark ? th.dark : th.light) + '"></i>' + t('t_' + th.id) + '</button>';
       }).join('') + '</div></div><div class="field" style="margin-top:16px"><span class="lbl">' + t('mode') + '</span>' + seg('mode', [['light', t('m_light')], ['dark', t('m_dark')], ['auto', t('m_auto')]], u.mode) + '<span class="hint">' + t('auto_hint') + '</span></div></section>' +
-      '<section class="card"><div class="card-head"><h2>' + t('data') + '</h2></div><p class="small muted" style="margin:0 0 12px">' + t('data_note') + '</p><div class="row wrap"><button class="btn ghost" data-act="export">' + t('export') + '</button><label class="btn ghost" style="cursor:pointer">' + t('import') + '<input type="file" accept="application/json" data-change="import" class="sr"></label><button class="btn ghost" data-act="replay">' + t('replay') + '</button><button class="btn danger" data-act="reset">' + t('reset') + '</button></div></section></div></div>';
+      '<section class="card"><div class="card-head"><h2>' + t('data') + '</h2></div><p class="small muted" style="margin:0 0 12px">' + t(CLOUD ? 'data_note_cloud' : 'data_note') + '</p><div class="row wrap"><button class="btn ghost" data-act="export">' + t('export') + '</button><label class="btn ghost" style="cursor:pointer">' + t('import') + '<input type="file" accept="application/json" data-change="import" class="sr"></label><button class="btn ghost" data-act="replay">' + t('replay') + '</button><button class="btn danger" data-act="reset">' + t('reset') + '</button></div></section></div></div>';
     return h;
   }
 
@@ -565,14 +731,20 @@
         '<div class="field"><label for="f-pdesc">' + t('project_desc') + ' <span class="muted xs">(' + t('optional') + ')</span></label><input id="f-pdesc" class="input" name="desc" maxlength="100" value="' + esc(pr.desc || '') + '"></div>' +
         '<div class="field"><label for="f-pdl">' + t('deadline') + ' <span class="muted xs">(' + t('optional') + ')</span></label><input id="f-pdl" class="input" type="date" name="deadline" value="' + esc(pr.deadline || '') + '"></div>' +
         '<div class="field"><span class="lbl">' + t('color') + '</span><div class="colors" role="radiogroup">' + PCOLORS.map(function (c) { return '<label><input type="radio" class="sr" name="color" value="' + c + '"' + (pr.color === c ? ' checked' : '') + ' data-change="color"><button type="button" tabindex="-1" class="' + (pr.color === c ? 'on' : '') + '" style="background:' + c + '" data-act="pickColor" data-v="' + c + '" aria-label="' + c + '"></button></label>'; }).join('') + '</div></div>' +
-        '<div class="actions">' + (p ? '<button type="button" class="btn danger" data-act="delProject" data-id="' + p.id + '" style="margin-inline-end:auto">' + t('delete') + '</button>' : '') + '<button type="button" class="btn ghost" data-act="closeModal">' + t('cancel') + '</button><button class="btn" type="submit">' + t('save') + '</button></div></form>';
+        '<div class="actions">' + (p ? (isOwner(p) ? '<button type="button" class="btn danger" data-act="delProject" data-id="' + p.id + '" style="margin-inline-end:auto">' + t('delete') + '</button>' : '<button type="button" class="btn danger" data-act="leaveProject" data-id="' + p.id + '" style="margin-inline-end:auto">' + t('leave_project') + '</button>') : '') + '<button type="button" class="btn ghost" data-act="closeModal">' + t('cancel') + '</button><button class="btn" type="submit">' + t('save') + '</button></div></form>';
     }
-    if (m.type === 'member') {
+    if (m.type === 'member' && CLOUD) {
+      var link = location.origin + location.pathname + '?join=' + encodeURIComponent(p.invite || '');
+      title = t('invite_title');
+      body = '<p class="small muted" style="margin:0">' + t('invite_text') + '</p><div class="field"><label for="f-link">' + t('invite_link') + '</label><input id="f-link" class="input" readonly value="' + esc(link) + '" style="direction:ltr;font-size:13px"></div>' +
+        '<div class="actions">' + (isOwner(p) ? '<button type="button" class="btn ghost" data-act="resetInvite" data-id="' + p.id + '" style="margin-inline-end:auto">' + t('new_link') + '</button>' : '') + (navigator.share ? '<button type="button" class="btn ghost" data-act="shareInvite" data-v="' + esc(link) + '">' + t('share') + '</button>' : '') + '<button type="button" class="btn" data-act="copyInvite" data-v="' + esc(link) + '">' + t('copy_link') + '</button></div>';
+    }
+    else if (m.type === 'member') {
       title = t('add_member');
       body = '<form data-form="member" style="display:flex;flex-direction:column;gap:16px"><div class="field"><label for="f-mname">' + t('member_name') + '</label><input id="f-mname" class="input" name="name" required maxlength="40" placeholder="' + t('member_ph') + '"></div><div class="note">' + t('member_note') + '</div>' + std + '</form>';
     }
     if (m.type === 'task') {
-      var x = m.tid ? p.tasks.filter(function (y) { return y.id === m.tid; })[0] : { who: (me(p) || {}).id };
+      var x = m.tid ? p.tasks.filter(function (y) { return y.id === m.tid; })[0] : { who: m.who != null ? m.who : (me(p) || {}).id };
       title = m.tid ? t('edit') : t('new_task');
       body = '<form data-form="task" style="display:flex;flex-direction:column;gap:16px"><div class="field"><label for="f-ttitle">' + t('task_title') + '</label><input id="f-ttitle" class="input" name="title" required maxlength="100" value="' + esc(x.title || '') + '" placeholder="' + t('task_ph') + '"></div>' +
         '<div class="row wrap" style="gap:12px;align-items:flex-start"><div class="field grow" style="min-width:160px"><label for="f-twho">' + t('assignee') + '</label><select id="f-twho" name="who" class="input"><option value="">' + t('unassigned') + '</option>' + p.members.map(function (mm) { return '<option value="' + mm.id + '"' + (x.who === mm.id ? ' selected' : '') + '>' + esc(memberName(p, mm)) + '</option>'; }).join('') + '</select></div>' +
@@ -586,7 +758,7 @@
     }
     if (m.type === 'confirm') {
       title = t('confirm');
-      body = '<p style="margin:0">' + esc(m.text) + '</p><div class="actions"><button class="btn ghost" data-act="closeModal">' + t('cancel') + '</button><button class="btn" style="background:var(--danger);color:#fff" data-act="doConfirm">' + t('delete') + '</button></div>';
+      body = '<p style="margin:0">' + esc(m.text) + '</p><div class="actions"><button class="btn ghost" data-act="closeModal">' + t('cancel') + '</button><button class="btn" style="background:var(--danger);color:#fff" data-act="doConfirm">' + (m.btn || t('delete')) + '</button></div>';
     }
     return '<div class="backdrop" data-act="backdrop"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="m-title"><div class="row between"><h2 id="m-title">' + title + '</h2><button class="icon-btn" data-act="closeModal" aria-label="' + t('close') + '">' + icon('x', 18) + '</button></div>' + body + '</div></div>';
   }
@@ -596,7 +768,7 @@
   }
   function closeModal() { ui.modal = null; renderModal(); if (ui.lastFocus && document.body.contains(ui.lastFocus)) ui.lastFocus.focus(); }
   function renderModal() { document.getElementById('modal').innerHTML = modalHtml(); }
-  function confirmBox(text, fn) { ui.confirmFn = fn; openModal({ type: 'confirm', text: text }); }
+  function confirmBox(text, fn, btn) { ui.confirmFn = fn; openModal({ type: 'confirm', text: text, btn: btn }); }
 
   /* ---------- actions ---------- */
   function split(id) { return id.split(':'); }
@@ -621,22 +793,56 @@
     editProject: function (d) { openModal({ type: 'project', pid: d.id }); },
     delProject: function (d) {
       var p = proj(d.id);
-      confirmBox(t('delete_project_q', { name: p.name }), function () { commit(function () { S.projects = S.projects.filter(function (x) { return x.id !== d.id; }); S.habits.forEach(function (h) { if (h.project === d.id) h.project = null; }); }); location.hash = '#/projects'; });
+      confirmBox(t('delete_project_q', { name: p.name }), function () {
+        commit(function () { S.projects = S.projects.filter(function (x) { return x.id !== d.id; }); S.habits.forEach(function (h) { if (h.project === d.id) h.project = null; }); });
+        remote(function () { return sb.from('projects').delete().eq('id', d.id); });
+        location.hash = '#/projects';
+      });
     },
+    leaveProject: function (d) {
+      var p = proj(d.id);
+      confirmBox(t('leave_q', { name: p.name }), function () {
+        commit(function () { S.projects = S.projects.filter(function (x) { return x.id !== d.id; }); S.habits.forEach(function (h) { if (h.project === d.id) h.project = null; }); });
+        remote(function () { return sb.from('project_members').delete().eq('project_id', d.id).eq('user_id', myId); });
+        location.hash = '#/projects';
+      }, t('leave_project'));
+    },
+    copyInvite: function (d) {
+      var done = function () { toast(t('copied')); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(d.v).then(done, function () { var i = document.getElementById('f-link'); i.select(); document.execCommand('copy'); done(); });
+      else { var i = document.getElementById('f-link'); i.select(); document.execCommand('copy'); done(); }
+    },
+    shareInvite: function (d) { navigator.share({ title: t('appName'), text: t('invite_share_text'), url: d.v }).catch(function () {}); },
+    resetInvite: function (d) {
+      sb.rpc('reset_invite', { p: d.id }).then(function (r) {
+        if (r.error) { toast(t('sync_err')); return; }
+        var p = proj(d.id); p.invite = r.data; renderModal(); toast(t('link_renewed'));
+      });
+    },
+    delNote: function (d) { var a = split(d.id); commit(function () { var p = proj(a[0]); p.notes = (p.notes || []).filter(function (n) { return n.id !== a[1]; }); }); remote(function () { return sb.from('notes').delete().eq('id', a[1]); }); },
+    signIn: function () { signIn(); },
+    signOut: function () { sb.auth.signOut().then(function () { location.hash = ''; location.reload(); }); },
     pickColor: function (d, el) { var inp = el.parentNode.querySelector('input'); inp.checked = true; el.closest('.colors').querySelectorAll('button').forEach(function (b) { b.classList.toggle('on', b === el); }); },
     addMember: function (d) { openModal({ type: 'member', pid: d.id }); },
-    delMember: function (d) { var a = split(d.id); commit(function () { var p = proj(a[0]); p.members = p.members.filter(function (m) { return m.id !== a[1]; }); p.tasks.forEach(function (x) { if (x.who === a[1]) x.who = ''; }); }); },
-    newTask: function (d) { openModal({ type: 'task', pid: d.id }); },
+    delMember: function (d) {
+      var a = split(d.id), p = proj(a[0]), m = member(p, a[1]);
+      confirmBox(t('remove_q', { name: m.name }), function () {
+        commit(function () { p.members = p.members.filter(function (x) { return x.id !== a[1]; }); if (!CLOUD) p.tasks.forEach(function (x) { if (x.who === a[1]) x.who = ''; }); });
+        remote(function () { return sb.from('project_members').delete().eq('project_id', a[0]).eq('user_id', a[1]); });
+      }, t('remove_member'));
+    },
+    newTask: function (d) { openModal({ type: 'task', pid: d.id, who: d.who }); },
     editTask: function (d) { var a = split(d.id); openModal({ type: 'task', pid: a[0], tid: a[1] }); },
-    delTask: function (d) { var a = split(d.id); closeModal(); commit(function () { var p = proj(a[0]); p.tasks = p.tasks.filter(function (x) { return x.id !== a[1]; }); }); },
+    delTask: function (d) { var a = split(d.id); closeModal(); commit(function () { var p = proj(a[0]); p.tasks = p.tasks.filter(function (x) { return x.id !== a[1]; }); }); remote(function () { return sb.from('tasks').delete().eq('id', a[1]); }); },
     toggleTask: function (d) {
       var a = split(d.id);
       commit(function () {
         var p = proj(a[0]), x = p.tasks.filter(function (y) { return y.id === a[1]; })[0];
         var wasComplete = pstats(p).complete, msBefore = x.ms ? msDone(p, p.milestones.filter(function (m) { return m.id === x.ms; })[0] || {}) : false;
-        x.done = !x.done; x.doneAt = x.done ? today() : null;
+        x.done = !x.done; x.doneAt = x.done ? today() : null; x.doneBy = x.done ? (CLOUD ? myId : x.who) : '';
+        remote(function () { return sb.from('tasks').update({ done: x.done, done_at: x.doneAt, done_by: x.done ? myId : null }).eq('id', x.id); });
         if (x.done) {
-          addEvent(p, { type: 'task', who: x.who || (me(p) || {}).id, x: x.title });
+          addEvent(p, { type: 'task', who: CLOUD ? myId : (x.who || (me(p) || {}).id), x: x.title });
           var ms = x.ms && p.milestones.filter(function (m) { return m.id === x.ms; })[0];
           if (ms && !msBefore && msDone(p, ms)) addEvent(p, { type: 'milestone', x: ms.name });
           if (!wasComplete && pstats(p).complete) addEvent(p, { type: 'project' });
@@ -645,8 +851,12 @@
     },
     showDone: function (d) { ui.showDone[d.id] = !ui.showDone[d.id]; render(); },
     newMs: function (d) { openModal({ type: 'ms', pid: d.id }); },
-    delMs: function (d) { var a = split(d.id); commit(function () { var p = proj(a[0]); p.milestones = p.milestones.filter(function (m) { return m.id !== a[1]; }); p.tasks.forEach(function (x) { if (x.ms === a[1]) x.ms = ''; }); }); },
-    cheer: function (d) { var a = split(d.id); commit(function () { var e = proj(a[0]).feed.filter(function (x) { return x.id === a[1]; })[0]; e.cheered = !e.cheered; }); },
+    delMs: function (d) { var a = split(d.id); commit(function () { var p = proj(a[0]); p.milestones = p.milestones.filter(function (m) { return m.id !== a[1]; }); p.tasks.forEach(function (x) { if (x.ms === a[1]) x.ms = ''; }); }); remote(function () { return sb.from('milestones').delete().eq('id', a[1]); }); },
+    cheer: function (d) {
+      var a = split(d.id), e = proj(a[0]).feed.filter(function (x) { return x.id === a[1]; })[0];
+      commit(function () { e.cheered = !e.cheered; });
+      remote(function () { return e.cheered ? sb.from('cheers').insert({ feed_id: e.id, user_id: myId }) : sb.from('cheers').delete().eq('feed_id', e.id).eq('user_id', myId); });
+    },
     range: function (d) { ui.range = d.v; render(); },
     pfilter: function (d) { ui.pfilter = d.v; render(); },
     bfilter: function (d) { ui.bfilter = d.v; render(); },
@@ -662,13 +872,19 @@
     obGo: function (d) { var inp = document.getElementById('ob-name'); if (inp) S.user.name = inp.value.trim(); S.ob = +d.v; save(); render(); },
     obFinish: function () { var inp = document.getElementById('ob-name'); if (inp) S.user.name = inp.value.trim(); finishOb(); },
     export: function () {
-      var blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
+      var blob = new Blob([JSON.stringify(CLOUD ? personal() : S, null, 2)], { type: 'application/json' });
       var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'flexly-' + today() + '.json'; document.body.appendChild(a); a.click(); a.remove();
     },
     replay: function () { commit(function () { S.onboarded = false; S.ob = 0; }); },
-    reset: function () { confirmBox(t('reset_q'), function () { var keep = S.user; S = fresh(); S.user = keep; S.onboarded = true; save(); location.hash = '#/today'; render(); }); }
+    reset: function () {
+      confirmBox(CLOUD ? t('reset_q_cloud') : t('reset_q'), function () {
+        var keep = S.user, projects = S.projects; S = fresh(); S.user = keep; S.onboarded = true; if (CLOUD) S.projects = projects;
+        if (CLOUD) pushPersonal(); save(); location.hash = '#/today'; render();
+      });
+    }
   };
-  function finishOb() { S.onboarded = true; S.ob = 0; save(); location.hash = '#/today'; render(); }
+  function finishOb() { S.onboarded = true; S.ob = 0; save(); syncProfileName(); if (route().name !== 'project') location.hash = '#/today'; render(); }
+  function syncProfileName() { if (!CLOUD || !myId) return; var n = S.user.name || profile.name; remote(function () { return sb.from('profiles').upsert({ id: myId, name: n, avatar_url: profile.avatar || null }); }); }
 
   var F = {
     habit: function (fd) {
@@ -687,11 +903,16 @@
       closeModal();
       var newId = uid();
       commit(function () {
-        if (pid) { var p = proj(pid); p.name = name; p.desc = desc; p.deadline = dl; p.color = color; return; }
-        var mid = uid();
-        var p2 = { id: newId, name: name, desc: desc, deadline: dl, color: color, created: today(), members: [{ id: mid, name: S.user.name || t('you'), me: true }], milestones: [], tasks: [], feed: [] };
-        addEvent(p2, { type: 'created', who: mid });
+        if (pid) {
+          var p = proj(pid); p.name = name; p.desc = desc; p.deadline = dl; p.color = color;
+          remote(function () { return sb.from('projects').update({ name: name, descr: desc, deadline: dl || null, color: color }).eq('id', pid); });
+          return;
+        }
+        var mid = CLOUD ? myId : uid();
+        var p2 = { id: newId, name: name, desc: desc, deadline: dl, color: color, created: today(), owner: CLOUD ? myId : null, invite: '', members: [{ id: mid, name: S.user.name || t('you'), avatar: profile.avatar, me: true }], milestones: [], tasks: [], feed: [], notes: [] };
         S.projects.push(p2);
+        remote(function () { return sb.from('projects').insert({ id: newId, name: name, descr: desc, deadline: dl || null, color: color }); });
+        addEvent(p2, { type: 'created', who: mid });
       });
       if (!pid) location.hash = '#/project/' + newId;
     },
@@ -705,16 +926,26 @@
       var pid = ui.modal.pid, tid = ui.modal.tid; closeModal();
       commit(function () {
         var p = proj(pid), v = { title: title, who: fd.get('who') || '', due: fd.get('due') || '', ms: fd.get('ms') || '' };
-        if (tid) { var x = p.tasks.filter(function (y) { return y.id === tid; })[0]; for (var k in v) x[k] = v[k]; }
-        else { v.id = uid(); v.done = false; v.created = today(); p.tasks.push(v); }
+        var row = { title: v.title, assignee: v.who || null, due: v.due || null, milestone_id: v.ms || null };
+        if (tid) { var x = p.tasks.filter(function (y) { return y.id === tid; })[0]; for (var k in v) x[k] = v[k]; remote(function () { return sb.from('tasks').update(row).eq('id', tid); }); }
+        else { v.id = uid(); v.done = false; v.created = today(); p.tasks.push(v); row.id = v.id; row.project_id = pid; remote(function () { return sb.from('tasks').insert(row); }); }
       });
     },
     ms: function (fd) {
       var name = String(fd.get('name') || '').trim(); if (!name) return;
       var pid = ui.modal.pid; closeModal();
-      commit(function () { proj(pid).milestones.push({ id: uid(), name: name, due: fd.get('due') || '' }); });
+      var ms = { id: uid(), name: name, due: fd.get('due') || '' };
+      commit(function () { proj(pid).milestones.push(ms); });
+      remote(function () { return sb.from('milestones').insert({ id: ms.id, project_id: pid, name: name, due: ms.due || null }); });
     },
-    name: function (fd) { commit(function () { S.user.name = String(fd.get('name') || '').trim(); S.projects.forEach(function (p) { var m = me(p); if (m) m.name = S.user.name || t('you'); }); }); toast(t('saved')); }
+    name: function (fd) { commit(function () { S.user.name = String(fd.get('name') || '').trim(); S.projects.forEach(function (p) { var m = me(p); if (m) m.name = S.user.name || t('you'); }); }); syncProfileName(); toast(t('saved')); },
+    note: function (fd, form) {
+      var body = String(fd.get('body') || '').trim(); if (!body) return;
+      var pid = form.dataset.id, n = { id: uid(), who: CLOUD ? myId : (me(proj(pid)) || {}).id, body: body, at: new Date().toISOString() };
+      form.querySelector('textarea').value = '';
+      commit(function () { var p = proj(pid); (p.notes = p.notes || []).unshift(n); });
+      remote(function () { return sb.from('notes').insert({ id: n.id, project_id: pid, body: body }); });
+    }
   };
   function toastBadges() { var now = unlockedIds(), n = now.filter(function (i) { return S.seenBadges.indexOf(i) < 0; }); S.seenBadges = now; save(); if (n.length) toast(t('new_badge', { x: t('b_' + n[0]) }), 'award'); }
 
@@ -739,7 +970,7 @@
     if (k === 'import') {
       var file = el.files[0]; if (!file) return;
       var r = new FileReader();
-      r.onload = function () { try { var s = JSON.parse(r.result); if (!s || s.v !== 1 || !Array.isArray(s.habits)) throw 0; S = s; save(); render(); toast(t('import_ok')); } catch (e) { toast(t('import_bad')); } };
+      r.onload = function () { try { var s = JSON.parse(r.result); if (!s || s.v !== 1 || !Array.isArray(s.habits)) throw 0; if (CLOUD) { applyPersonal(s); pushPersonal(); } else S = s; save(); render(); toast(t('import_ok')); } catch (e) { toast(t('import_bad')); } };
       r.readAsText(file);
     }
   });
@@ -747,9 +978,22 @@
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && ui.modal) closeModal(); });
 
   /* ---------- render ---------- */
+  function viewLoading() { return '<div class="ob"><div class="ob-card" style="align-items:center;text-align:center"><span class="logo" style="width:48px;height:48px;border-radius:14px">' + icon('circlecheck', 26, 2) + '</span><p>' + t('loading') + '</p></div></div>'; }
+  function viewLogin() {
+    var u = S.user;
+    var langSw = '<div class="seg" role="radiogroup" aria-label="' + t('language') + '">' + [['ar', 'ع'], ['en', 'EN']].map(function (o) { return '<button role="radio" aria-checked="' + (u.lang === o[0]) + '" class="' + (u.lang === o[0] ? 'on' : '') + '" data-act="setLocal" data-k="lang" data-v="' + o[0] + '" style="min-height:34px;padding:0 10px">' + o[1] + '</button>'; }).join('') + '</div>';
+    return '<div class="ob"><div class="ob-card"><div class="row between"><div class="brand" style="padding:0"><span class="logo" style="width:34px;height:34px;border-radius:10px">' + icon('circlecheck', 19, 2) + '</span><b>' + t('appName') + '</b></div>' + langSw + '</div>' +
+      '<div class="ob-hero">' + icon('users', 52, 1.6) + '</div><div style="text-align:center"><h1>' + (ui.invite ? t('login_invited', { x: esc(ui.invite) }) : t('login_title')) + '</h1><p style="margin-top:10px">' + t('login_text') + '</p></div>' +
+      '<button class="btn" data-act="signIn" style="background:#5865F2;color:#fff;min-height:52px;font-size:16px">' + icon('users', 20, 2) + t('login_discord') + '</button>' +
+      '<p class="xs muted" style="text-align:center;margin:0">' + t('login_note') + '</p></div></div>';
+  }
+  function keepInputs(root) { var o = {}; root.querySelectorAll('[data-keep]').forEach(function (el) { if (el.id && el.value) o[el.id] = el.value; }); var a = document.activeElement; o.__focus = a && root.contains(a) && a.id ? a.id : null; return o; }
+  function restoreInputs(o) { for (var id in o) { if (id === '__focus') continue; var el = document.getElementById(id); if (el) el.value = o[id]; } if (o.__focus) { var f = document.getElementById(o.__focus); if (f) { f.focus(); try { var l = f.value.length; f.setSelectionRange(l, l); } catch (e) {} } } }
   function render() {
     applyTheme();
     var root = document.getElementById('root');
+    if (CLOUD && booting) { root.innerHTML = viewLoading(); return; }
+    if (CLOUD && !session) { root.innerHTML = viewLogin(); return; }
     if (!S.onboarded) { root.innerHTML = viewOnboarding(); return; }
     var r = route(), v;
     if (r.name === 'habits') v = viewHabits();
@@ -758,10 +1002,30 @@
     else if (r.name === 'achievements') v = viewAchievements();
     else if (r.name === 'settings') v = viewSettings();
     else v = viewToday();
+    var kept = keepInputs(root);
     root.innerHTML = shell(v);
-    renderModal();
+    restoreInputs(kept);
   }
-  render();
+  A.setLocal = function (d) { S.user[d.k] = d.v; try { localStorage.setItem(KEY + '-prefs', JSON.stringify({ lang: S.user.lang })); } catch (e) {} render(); };
+  async function boot() {
+    var q = new URLSearchParams(location.search), join = q.get('join');
+    if (join) { sessionStorage.setItem('flexly-join', join); q.delete('join'); history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '') + location.hash); }
+    if (!CLOUD) { render(); return; }
+    try { var pr = JSON.parse(localStorage.getItem(KEY + '-prefs')); if (pr && pr.lang) S.user.lang = pr.lang; } catch (e) {}
+    render();
+    var r = await sb.auth.getSession();
+    session = r.data && r.data.session;
+    if (new URLSearchParams(location.search).has('code')) history.replaceState(null, '', location.pathname + location.hash);
+    sb.auth.onAuthStateChange(function (ev, s) { if (ev === 'SIGNED_OUT') { session = null; myId = null; render(); } else if (s) session = s; });
+    if (!session) {
+      booting = false;
+      var code = sessionStorage.getItem('flexly-join');
+      if (code) { var inf = await sb.rpc('invite_info', { code: code }); if (inf.data && inf.data[0]) ui.invite = inf.data[0].name; }
+      render(); return;
+    }
+    await startCloud();
+  }
+  boot();
   // refresh "today" when the date changes while the app is open
   var lastDay = today();
   setInterval(function () { if (today() !== lastDay) { lastDay = today(); render(); } }, 60000);
