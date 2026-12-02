@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>الإعدادات: الثيم</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+*{box-sizing:border-box}
+a{text-decoration:none}
+button{font-family:inherit}
+</style>
+</head>
+<body>
+<template id="tpl">
+<div dir="rtl" style="min-height:100vh; display:flex; flex-wrap:wrap; font-family:'IBM Plex Sans Arabic',system-ui,sans-serif; color:{{text}}; background:{{bg}}">
+
+<nav aria-label="القائمة الرئيسية" style="flex:1 1 248px; background:{{surface}}; border-left:1px solid {{border}}; padding:28px 20px; display:flex; flex-direction:column; gap:28px">
+<div style="display:flex; align-items:center; gap:10px">
+<div style="width:40px; height:40px; border-radius:12px; background:{{accent}}; display:flex; align-items:center; justify-content:center; color:{{onAccent}}"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="m8 12 3 3 5-6"></path></svg></div>
+<div style="font-weight:700; font-size:18px">[اسم التطبيق]</div>
+</div>
+<div style="display:flex; flex-direction:column; gap:4px">
+<a href="today.html" style="padding:11px 14px; border-radius:10px; color:{{muted}}">يومي</a>
+<a href="habits.html" style="padding:11px 14px; border-radius:10px; color:{{muted}}">العادات والتتبع</a>
+<a href="projects.html" style="padding:11px 14px; border-radius:10px; color:{{muted}}">المشاريع</a>
+<a href="achievements.html" style="padding:11px 14px; border-radius:10px; color:{{muted}}">الإنجازات</a>
+<a href="settings.html" aria-current="page" style="padding:11px 14px; border-radius:10px; background:{{soft}}; color:{{softText}}; font-weight:600">الإعدادات</a>
+</div>
+</nav>
+
+<main style="flex:999 1 560px; min-width:0; padding:32px 40px 48px">
+<div style="max-width:1120px; margin:0 auto; display:flex; flex-direction:column; gap:24px">
+
+<header>
+<h1 style="margin:0; font-size:30px; font-weight:700">الإعدادات</h1>
+<div style="font-size:14px; color:{{muted}}; margin-top:4px">اختر شكل التطبيق اللي يريحك. التغيير يطبق على كل الصفحات.</div>
+</header>
+
+<section aria-labelledby="theme-h" style="background:{{surface}}; border:1px solid {{border}}; border-radius:18px; padding:22px">
+<div style="display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; align-items:baseline; margin-bottom:16px">
+<h2 id="theme-h" style="margin:0; font-size:18px">ثيم الألوان</h2>
+<span style="font-size:13px; color:{{muted}}">المختار: {{themeName}}</span>
+</div>
+<div role="radiogroup" aria-label="ثيم الألوان" style="display:flex; flex-wrap:wrap; gap:14px">
+<sc-for list="{{themes}}" as="t" hint-placeholder-count="7">
+<button type="button" role="radio" aria-checked="{{t.checked}}" onClick="{{t.pick}}" style="flex:1 1 130px; display:flex; flex-direction:column; gap:10px; padding:12px; border-radius:14px; background:{{surface}}; cursor:pointer; font:inherit; color:inherit; text-align:right; {{t.ring}}">
+<div style="height:64px; border-radius:10px; padding:8px; display:flex; flex-direction:column; justify-content:space-between; background:{{t.bg}}">
+<div style="display:flex; gap:4px"><span style="width:20px; height:6px; border-radius:3px; background:{{t.accent}}"></span><span style="width:32px; height:6px; border-radius:3px; background:{{t.line}}"></span></div>
+<div style="height:8px; border-radius:4px; background:{{t.line}}; overflow:hidden"><div style="width:65%; height:100%; background:{{t.accent}}"></div></div>
+</div>
+<div style="display:flex; align-items:center; gap:8px"><span style="width:16px; height:16px; border-radius:50%; flex:none; background:{{t.accent}}"></span><span style="font-weight:600; font-size:14px">{{t.name}}</span></div>
+</button>
+</sc-for>
+</div>
+</section>
+
+<div style="display:flex; flex-wrap:wrap; gap:24px; align-items:flex-start">
+<div style="flex:1 1 380px; display:flex; flex-direction:column; gap:24px">
+<section aria-labelledby="mode-h" style="background:{{surface}}; border:1px solid {{border}}; border-radius:18px; padding:22px">
+<h2 id="mode-h" style="margin:0 0 6px; font-size:18px">المظهر</h2>
+<div style="font-size:13px; color:{{muted}}; margin-bottom:14px">«تلقائي» يتبع إعدادات جهازك</div>
+<div role="radiogroup" aria-label="المظهر" style="display:flex; gap:6px; padding:4px; border-radius:12px; background:{{bg}}">
+<sc-for list="{{modes}}" as="m" hint-placeholder-count="3"><button type="button" role="radio" aria-checked="{{m.checked}}" onClick="{{m.pick}}" style="flex:1; height:44px; border:0; border-radius:9px; font-size:14px; font-weight:600; cursor:pointer; {{m.style}}">{{m.label}}</button></sc-for>
+</div>
+</section>
+
+<section aria-labelledby="gen-h" style="background:{{surface}}; border:1px solid {{border}}; border-radius:18px; padding:8px 22px">
+<h2 id="gen-h" style="margin:14px 0 4px; font-size:18px">عام</h2>
+<sc-for list="{{switches}}" as="s" hint-placeholder-count="4">
+<div style="display:flex; align-items:center; gap:12px; padding:14px 0; border-top:1px solid {{border}}">
+<div style="flex:1"><div style="font-weight:600; font-size:15px">{{s.label}}</div><div style="font-size:12px; color:{{muted}}">{{s.hint}}</div></div>
+<button type="button" role="switch" aria-checked="{{s.checked}}" aria-label="{{s.label}}" onClick="{{s.flip}}" style="width:52px; height:30px; flex:none; border:0; border-radius:15px; padding:3px; cursor:pointer; display:flex; {{s.track}}"><span style="width:24px; height:24px; border-radius:50%; background:#fff"></span></button>
+</div>
+</sc-for>
+</section>
+</div>
+
+<section aria-labelledby="prev-h" style="flex:1 1 380px; background:{{surface}}; border:1px solid {{border}}; border-radius:18px; padding:22px">
+<h2 id="prev-h" style="margin:0 0 16px; font-size:18px">معاينة</h2>
+<div style="border-radius:14px; padding:18px; background:{{bg}}; display:flex; flex-direction:column; gap:14px">
+<div style="display:flex; justify-content:space-between; align-items:center"><div style="font-weight:700; font-size:17px">صباح الخير، [اسمك]</div><span style="height:36px; padding:0 14px; border-radius:10px; background:{{accent}}; color:{{onAccent}}; display:flex; align-items:center; font-size:13px; font-weight:600">+ عادة جديدة</span></div>
+<div style="display:flex; gap:10px">
+<div style="flex:1; background:{{surface}}; border-radius:12px; padding:12px"><div style="font-size:12px; color:{{muted}}">إنجاز اليوم</div><div style="font-size:20px; font-weight:700">4 من 6</div></div>
+<div style="flex:1; background:{{surface}}; border-radius:12px; padding:12px"><div style="font-size:12px; color:{{muted}}">السلسلة</div><div style="font-size:20px; font-weight:700">12 يوم</div></div>
+</div>
+<div style="background:{{surface}}; border-radius:12px; padding:12px">
+<div style="display:flex; justify-content:space-between; font-size:13px; margin-bottom:6px"><span>إطلاق المتجر</span><span style="font-weight:700">68%</span></div>
+<div style="height:8px; border-radius:8px; background:{{border}}; overflow:hidden"><div style="width:68%; height:100%; background:{{accent}}"></div></div>
+</div>
+<div style="display:flex; align-items:center; gap:10px; background:{{surface}}; border-radius:12px; padding:12px">
+<span style="width:22px; height:22px; border-radius:7px; background:{{accent}}; color:{{onAccent}}; display:flex; align-items:center; justify-content:center"><svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"></path></svg></span>
+<span style="flex:1; font-size:14px; font-weight:600">قراءة 20 صفحة</span>
+<span style="font-size:12px; font-weight:600; padding:3px 10px; border-radius:20px; background:{{soft}}; color:{{softText}}">12 يوم</span>
+</div>
+<div style="display:flex; align-items:flex-end; gap:8px; height:70px">
+<sc-for list="{{bars}}" as="b" hint-placeholder-count="7"><div style="flex:1; border-radius:5px 5px 2px 2px; height:{{b.h}}px; background:{{b.c}}"></div></sc-for>
+</div>
+</div>
+</section>
+</div>
+
+</div>
+</main>
+</div>
+</template>
+<div id="app"></div>
+<script src="dc-lite.js"></script>
+<script>
+class Component extends DCLogic {
+  renderVals() {
+    const st = this.state || {};
+    const themeId = st.theme || 'oasis';
+    const mode = st.mode || 'light';
+    const sw = st.sw || { hijri: false, prayer: true, remind: true, week: true, deadline: true };
+    const T = [
+      { id: 'oasis', name: 'واحة', accent: '#1F6F5C', soft: '#E3EFEA', softText: '#174F42' },
+      { id: 'sea', name: 'بحر', accent: '#2F5DA8', soft: '#E4ECF8', softText: '#1F4380' },
+      { id: 'sunset', name: 'غروب', accent: '#C2581F', soft: '#FBE9DD', softText: '#8A3A10' },
+      { id: 'lavender', name: 'لافندر', accent: '#6B4FA0', soft: '#EEE8F7', softText: '#4B3478' },
+      { id: 'rose', name: 'ورد', accent: '#B23A6B', soft: '#F8E5EE', softText: '#842650' },
+      { id: 'sand', name: 'رمل', accent: '#8A6A1F', soft: '#F4EDDB', softText: '#614912' },
+      { id: 'night', name: 'ليل', accent: '#4FBF9A', soft: '#1E3A31', softText: '#BDEBD9', dark: true }
+    ];
+    const t = T.find((x) => x.id === themeId) || T[0];
+    const dark = t.dark || mode === 'dark';
+    const P = dark
+      ? { bg: '#111614', surface: '#1A201E', text: '#EDF0EE', muted: '#A7AFAB', border: '#2C3431' }
+      : { bg: '#F4F3EE', surface: '#FFFFFF', text: '#1C1F1E', muted: '#5B635F', border: '#E4E2DA' };
+    const soft = dark && !t.dark ? '#26302D' : t.soft;
+    const softText = dark && !t.dark ? '#E3ECE8' : t.softText;
+    const onAccent = t.id === 'night' ? '#0D1A15' : '#FFFFFF';
+    const themes = T.map((x) => ({
+      name: x.name, accent: x.accent, checked: x.id === t.id ? 'true' : 'false',
+      bg: x.dark ? '#111614' : '#F4F3EE', line: x.dark ? '#2C3431' : '#E4E2DA',
+      pick: () => { DC.setAccent(x.id === 'night' ? '#2E7D66' : x.accent); this.setState({ theme: x.id }); },
+      ring: x.id === t.id ? 'border:2px solid ' + t.accent + '; box-shadow:0 0 0 3px ' + (dark ? '#26302D' : t.soft) : 'border:2px solid ' + P.border
+    }));
+    const modeDefs = [{ id: 'light', label: 'فاتح' }, { id: 'dark', label: 'داكن' }, { id: 'auto', label: 'تلقائي' }];
+    const modes = modeDefs.map((m) => ({
+      label: m.label, checked: m.id === mode ? 'true' : 'false',
+      pick: () => this.setState({ mode: m.id }),
+      style: m.id === mode ? 'background:' + t.accent + '; color:' + onAccent : 'background:transparent; color:' + P.muted
+    }));
+    const swDefs = [
+      { id: 'hijri', label: 'التقويم الهجري', hint: 'اعرض التواريخ بالهجري' },
+      { id: 'prayer', label: 'مراعاة أوقات الصلاة', hint: 'ما يجيك تذكير وقت الصلاة' },
+      { id: 'deadline', label: 'تنبيه قبل الديدلاين', hint: 'قبل 3 أيام وقبل يوم من موعد التسليم' },
+      { id: 'remind', label: 'تذكير يومي', hint: 'الساعة 9 مساءً بالعادات اللي ما خلصت' },
+      { id: 'week', label: 'الأسبوع يبدأ السبت', hint: 'في الرسوم والتقارير' }
+    ];
+    const switches = swDefs.map((s) => {
+      const on = !!sw[s.id];
+      return { ...s, checked: on ? 'true' : 'false',
+        flip: () => this.setState({ sw: { ...sw, [s.id]: !on } }),
+        track: 'justify-content:' + (on ? 'flex-end' : 'flex-start') + '; background:' + (on ? t.accent : (dark ? '#3A4340' : '#C9CDC9')) };
+    });
+    const bars = [100, 83, 67, 100, 66, 0, 0].map((v, i) => ({
+      h: Math.max(6, Math.round(v * 0.65)),
+      c: i === 4 ? t.accent : v === 0 ? P.border : (dark ? '#3A4A44' : t.soft)
+    }));
+    return { ...P, accent: t.accent, soft, softText, onAccent, themeName: t.name, themes, modes, switches, bars };
+  }
+}
+DC.mount(Component, { persist: 'settings' });
+</script>
+</body>
+</html>
